@@ -54,10 +54,20 @@ To run without installing: `python3 localhost_manager.py`
 | `manager --list` | Print your servers in the terminal |
 | `manager --list --all` | Include editor, tool, and system ports |
 | `manager --stop 8000` | Gracefully stop whatever of yours listens on 8000 |
+| `manager --update` | Check GitHub for a newer release and install it |
+| `manager --version` | Print the version |
 
 In the window: click a row for details, click `✕ Stop` on a row to stop it,
 right-click for more options, `F5` to refresh, `Ctrl+[` and `Ctrl+]` to
 change opacity.
+
+## Updating
+
+Click `Check for updates` in the bottom-right corner of the window, or run
+`manager --update`. The app asks GitHub for the latest release and, if it is
+newer than what you have, offers to install it and then restarts itself. A git
+clone is updated with `git pull --ff-only`; any other copy has its files
+replaced from the release archive. Nothing is contacted until you ask.
 
 ## Notes
 

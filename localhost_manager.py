@@ -8,9 +8,12 @@ Standard library only (tkinter + /proc + the `ss` command that ships with Ubuntu
     manager --list        print the table in the terminal
     manager --list --all  include editor/tool internals and system ports
     manager --stop PORT   gracefully stop whatever of yours listens on PORT
+    manager --update      check GitHub for a newer release and install it
+    manager --version     print the version
 """
 import datetime
 import http.client
+import io
 import json
 import os
 import pwd
@@ -21,9 +24,15 @@ import signal
 import socket
 import subprocess
 import sys
+import tarfile
 import threading
 import time
+import urllib.error
+import urllib.request
 import webbrowser
+
+__version__ = "1.0.0"
+REPO = "Gene-Weaver/localhostmanager"
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 ME = os.getuid()
@@ -596,6 +605,99 @@ def http_probe(port, addrs):
             "title": re.sub(r"\s+", " ", m.group(1)).strip()[:120] if m else ""}
 
 
+# -------------------------------------------------------------- updates ---
+
+def parse_version(text):
+    return tuple(int(n) for n in re.findall(r"\d+", text)[:3])
+
+
+def _fetch(url, timeout=15):
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "localhost-manager",
+        "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def check_update():
+    """Ask GitHub for the latest release. Nothing is contacted until this runs."""
+    try:
+        data = json.loads(_fetch(
+            f"https://api.github.com/repos/{REPO}/releases/latest"))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            raise RuntimeError("No releases have been published yet.")
+        raise RuntimeError(f"GitHub answered with HTTP {exc.code}.")
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"Could not reach GitHub ({exc}).")
+    tag = data.get("tag_name", "")
+    return {"tag": tag, "ref": f"refs/tags/{tag}",
+            "notes": (data.get("body") or "").strip(),
+            "url": data.get("html_url", ""),
+            "newer": parse_version(tag) > parse_version(__version__)}
+
+
+def apply_update(release, app_dir=None):
+    """Bring the app folder up to the release. Returns a short description.
+
+    A git checkout is fast-forwarded with git. Any other copy has its files
+    replaced from the release archive.
+    """
+    app_dir = app_dir or APP_DIR
+    if not os.access(app_dir, os.W_OK):
+        raise RuntimeError(f"No permission to write to {app_dir}.")
+    if os.path.isdir(os.path.join(app_dir, ".git")) and shutil.which("git"):
+        try:
+            done = subprocess.run(["git", "-C", app_dir, "pull", "--ff-only"],
+                                  capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise RuntimeError(f"git pull failed ({exc}).")
+        if done.returncode != 0:
+            lines = (done.stderr or done.stdout).strip().splitlines()
+            raise RuntimeError("git pull failed: " + (lines[-1] if lines else "?"))
+        return "updated with git pull"
+
+    try:
+        blob = _fetch(f"https://github.com/{REPO}/archive/{release['ref']}.tar.gz",
+                      timeout=30)
+    except OSError as exc:
+        raise RuntimeError(f"Download failed ({exc}).")
+    files = []
+    with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as archive:
+        for member in archive.getmembers():
+            if not member.isfile() or "/" not in member.name:
+                continue
+            rel = os.path.normpath(member.name.split("/", 1)[1])
+            if rel.startswith(("..", "/")) or rel.startswith("screenshots"):
+                continue
+            files.append((rel, archive.extractfile(member).read(), member.mode))
+    if not any(rel == "localhost_manager.py" for rel, _, _ in files):
+        raise RuntimeError("The release archive does not contain the app.")
+    for rel, content, mode in files:
+        target = os.path.join(app_dir, rel)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        tmp = target + ".new"
+        with open(tmp, "wb") as f:
+            f.write(content)
+        os.chmod(tmp, 0o755 if mode & 0o100 else 0o644)
+        os.replace(tmp, target)
+    return f"installed {len(files)} files from the release"
+
+
+def cli_update():
+    try:
+        release = check_update()
+        if not release["newer"]:
+            print(f"Up to date (v{__version__}; latest release is {release['tag']}).")
+            return 0
+        print(f"Updating v{__version__} to {release['tag']}…")
+        print("Done: " + apply_update(release) + ".")
+        return 0
+    except RuntimeError as exc:
+        print(f"Update failed: {exc}")
+        return 1
+
+
 # ------------------------------------------------------------------ CLI ---
 
 def cli_scan():
@@ -793,9 +895,17 @@ def run_gui(select_port=None):
     for delay in (100, 400, 1200):
         root.after(delay, apply_opacity)
 
-    status = tk.Label(root, text="", anchor="w", bg=BG, fg=MUTED, font=F(9),
+    style.configure("Link.TButton", padding=(8, 2), font=F(9), foreground=MUTED,
+                    borderwidth=0, relief="flat")
+    style.map("Link.TButton", foreground=[("disabled", DIM), ("active", ACCENT)])
+    bottom = tk.Frame(root, bg=BG)
+    bottom.pack(fill="x", side="bottom")
+    update_btn = ttk.Button(bottom, style="Link.TButton",
+                            text=f"v{__version__}   ·   Check for updates")
+    update_btn.pack(side="right", padx=(0, 10), pady=4)
+    status = tk.Label(bottom, text="", anchor="w", bg=BG, fg=MUTED, font=F(9),
                       padx=16, pady=6)
-    status.pack(fill="x", side="bottom")
+    status.pack(fill="x", side="left", expand=True)
 
     panes = tk.PanedWindow(root, orient="horizontal", bg=BG, sashwidth=8, bd=0)
     panes.pack(fill="both", expand=True, padx=16)
@@ -1263,6 +1373,17 @@ def run_gui(select_port=None):
                     wake.set()
                 elif kind == "error":
                     set_status(ev[1])
+                elif kind == "update_checked":
+                    update_checked(ev[1], ev[2])
+                elif kind == "update_done":
+                    update_btn.state(["!disabled"])
+                    if ev[1]:
+                        messagebox.showinfo(
+                            "Updated", f"Localhost Manager was {ev[2]}.\n\n"
+                            "It will now restart.", parent=root)
+                        restart()
+                    else:
+                        flash(ev[2], False)
                 elif kind == "raise":
                     root.deiconify()
                     root.lift()
@@ -1280,6 +1401,55 @@ def run_gui(select_port=None):
             pass
         root.destroy()
 
+    def flash(text, ok=True):
+        set_status(text)
+        status.configure(fg=GOOD if ok else DANGER)
+        root.after(8000, lambda: status.configure(fg=MUTED))
+
+    def restart():
+        on_close()
+        os.execv(sys.executable, [sys.executable, os.path.abspath(__file__)])
+
+    def start_update_check():
+        update_btn.state(["disabled"])
+        set_status("Checking GitHub for a newer release…")
+
+        def work():
+            try:
+                events.put(("update_checked", check_update(), None))
+            except Exception as exc:
+                events.put(("update_checked", None, str(exc)))
+        threading.Thread(target=work, daemon=True).start()
+
+    def update_checked(release, error):
+        if error:
+            update_btn.state(["!disabled"])
+            flash(f"Update check failed: {error}", False)
+            return
+        if not release["newer"]:
+            update_btn.state(["!disabled"])
+            flash(f"You are up to date (v{__version__}).")
+            return
+        notes = release["notes"][:600]
+        if not messagebox.askyesno(
+                "Update available",
+                f"Version {release['tag']} is available (you have v{__version__})."
+                + (f"\n\n{notes}" if notes else "")
+                + "\n\nUpdate now? Your running servers are not affected.",
+                parent=root):
+            update_btn.state(["!disabled"])
+            set_status(f"Update to {release['tag']} skipped.")
+            return
+        set_status(f"Updating to {release['tag']}…")
+
+        def work():
+            try:
+                events.put(("update_done", True, apply_update(release)))
+            except Exception as exc:
+                events.put(("update_done", False, f"Update failed: {exc}"))
+        threading.Thread(target=work, daemon=True).start()
+
+    update_btn.configure(command=start_update_check)
     root.protocol("WM_DELETE_WINDOW", on_close)
     threading.Thread(target=scan_loop, daemon=True).start()
     threading.Thread(target=instance_loop, daemon=True).start()
@@ -1293,6 +1463,11 @@ def main(argv):
     if "-h" in argv or "--help" in argv:
         print(__doc__.strip())
         return 0
+    if "--version" in argv:
+        print(f"Localhost Manager {__version__}")
+        return 0
+    if "--update" in argv:
+        return cli_update()
     if "--list" in argv:
         return cli_list("--all" in argv)
     if "--stop" in argv:

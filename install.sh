@@ -15,7 +15,7 @@ cat > "$HOME/bin/manager" <<EOF
 #!/bin/sh
 # Localhost Manager launcher (written by $DIR/install.sh)
 case "\$1" in
-    --list|--stop|-h|--help) exec $PY "$APP" "\$@" ;;
+    --list|--stop|--update|--version|-h|--help) exec $PY "$APP" "\$@" ;;
 esac
 setsid -f $PY "$APP" "\$@" >/dev/null 2>&1
 EOF
