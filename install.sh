@@ -41,8 +41,9 @@ StartupWMClass=Localhost-manager
 EOF
 update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
 
-# Pin to the GNOME dock if it is not there yet.
-if command -v gsettings >/dev/null 2>&1; then
+# Pin to the GNOME dock if it is not there yet. Skipped with --refresh, which
+# the app uses after an update to rewrite the launcher only.
+if [ "$1" != "--refresh" ] && command -v gsettings >/dev/null 2>&1; then
     FAV="$(gsettings get org.gnome.shell favorite-apps 2>/dev/null || true)"
     case "$FAV" in
         *localhost-manager.desktop*|"") ;;
