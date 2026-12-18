@@ -17,6 +17,13 @@ cat > "$HOME/bin/manager" <<EOF
 case "\$1" in
     --list|--stop|--update|--version|-h|--help) exec $PY "$APP" "\$@" ;;
 esac
+# Start it from the systemd user session instead of as a child of this
+# terminal. Otherwise, when the terminal lives inside a snap app such as
+# VS Code, the desktop groups the window under that app's dock icon.
+if command -v systemd-run >/dev/null 2>&1 && \\
+   systemd-run --user --collect --quiet $PY "$APP" "\$@" 2>/dev/null; then
+    exit 0
+fi
 setsid -f $PY "$APP" "\$@" >/dev/null 2>&1
 EOF
 chmod +x "$HOME/bin/manager"
