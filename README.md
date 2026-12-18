@@ -56,10 +56,38 @@ To run without installing: `python3 localhost_manager.py`
 | `manager --stop 8000` | Gracefully stop whatever of yours listens on 8000 |
 | `manager --update` | Check GitHub for a newer release and install it |
 | `manager --version` | Print the version |
+| `manager --launchers` | List your launchers |
+| `manager --launch ID` | Start a launcher |
+| `manager --add-launcher ...` | Add or update a launcher (see below) |
+| `manager --remove-launcher ID` | Remove a launcher |
 
 In the window: click a row for details, click `✕ Stop` on a row to stop it,
 right-click for more options, `F5` to refresh, `Ctrl+[` and `Ctrl+]` to
 change opacity.
+
+## Launcher tab
+
+The `LAUNCHER` tab is a grid of your own apps: Electron apps, local web
+servers, anything you start with a command. Click a tile to start it (web apps
+open in the browser once their port answers), right-click to stop it, favorite
+it, open its folder, or see its log. Favorites sit above a divider line. A
+green dot marks what is running.
+
+Launchers are private to your copy. They live in `local/`, which is
+git-ignored and never touched by updates, so nothing about your apps reaches
+GitHub.
+
+Add one from the terminal:
+
+```sh
+manager --add-launcher --name "My App" --cwd ~/code/my-app \
+    --command "./.venv/bin/python server.py --port 8000" \
+    --kind web --port 8000 --icon ~/code/my-app/logo.png
+```
+
+Without `--icon` the tile shows two letters. [LAUNCHERS.md](LAUNCHERS.md) is
+the full protocol, written so an AI coding agent can add a launcher when you
+tell it to "add this to the Localhost Manager".
 
 ## Updating
 

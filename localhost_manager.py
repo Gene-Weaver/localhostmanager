@@ -9,9 +9,21 @@ Standard library only (tkinter + /proc + the `ss` command that ships with Ubuntu
     manager --list --all  include editor/tool internals and system ports
     manager --stop PORT   gracefully stop whatever of yours listens on PORT
     manager --update      check GitHub for a newer release and install it
+
+Launcher tab (your own apps; stored privately in local/, never in git):
+    manager --launchers                 list them
+    manager --launch ID                 start one
+    manager --add-launcher --name NAME --cwd DIR --command CMD
+            [--id ID] [--kind electron|web|other] [--port N] [--url URL]
+            [--icon FILE] [--letters XX] [--favorite] [--description TEXT]
+    manager --remove-launcher ID
+    See LAUNCHERS.md for the full protocol.
+
     manager --version     print the version
 """
+import argparse
 import datetime
+import glob
 import http.client
 import io
 import json
@@ -19,19 +31,21 @@ import os
 import pwd
 import queue
 import re
+import shlex
 import shutil
 import signal
 import socket
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.request
 import webbrowser
 
-__version__ = "1.0.102"
+__version__ = "1.0.103"
 REPO = "Gene-Weaver/localhostmanager"
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -605,6 +619,279 @@ def http_probe(port, addrs):
             "title": re.sub(r"\s+", " ", m.group(1)).strip()[:120] if m else ""}
 
 
+# ------------------------------------------------------------ launchers ---
+# One JSON file per app in local/launchers/. The folder is private to this
+# machine's copy: it is git-ignored and never touched by updates.
+
+LOCAL_DIR = os.path.join(APP_DIR, "local")
+LAUNCHER_DIR = os.path.join(LOCAL_DIR, "launchers")
+ICON_DIR = os.path.join(LOCAL_DIR, "icons")
+LOG_DIR = os.path.join(HOME, ".cache", "localhost_manager", "logs")
+ICON_SIZE = 64
+LAUNCHER_KINDS = ("electron", "web", "other")
+
+
+def slugify(text):
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:40] or "app"
+
+
+def default_letters(name):
+    words = re.findall(r"[A-Za-z0-9]+", name)
+    if len(words) >= 2:
+        return (words[0][0] + words[1][0]).upper()
+    caps = [c for c in (words[0] if words else "") if c.isupper()]
+    if len(caps) >= 2:
+        return caps[0] + caps[1]
+    return (words[0][:2] if words else "?").capitalize()
+
+
+def load_launchers():
+    out = []
+    try:
+        names = sorted(os.listdir(LAUNCHER_DIR))
+    except OSError:
+        return out
+    for fn in names:
+        if not fn.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(LAUNCHER_DIR, fn)) as f:
+                d = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(d, dict) or not d.get("command"):
+            continue
+        d["id"] = fn[:-5]
+        d.setdefault("name", d["id"])
+        d["cwd"] = os.path.expanduser(d.get("cwd") or HOME)
+        d["kind"] = d.get("kind") if d.get("kind") in LAUNCHER_KINDS else "other"
+        d["letters"] = str(d.get("letters") or default_letters(d["name"]))[:2]
+        d["favorite"] = bool(d.get("favorite"))
+        if d.get("port") and not d.get("url"):
+            d["url"] = f"http://localhost:{d['port']}"
+        out.append(d)
+    out.sort(key=lambda d: (not d["favorite"], d["name"].lower()))
+    return out
+
+
+def write_launcher(lid, data):
+    os.makedirs(LAUNCHER_DIR, exist_ok=True)
+    clean = {k: v for k, v in data.items()
+             if k != "id" and v not in (None, "")
+             and not (k == "favorite" and v is False)}
+    path = os.path.join(LAUNCHER_DIR, lid + ".json")
+    with open(path + ".new", "w") as f:
+        json.dump(clean, f, indent=2)
+        f.write("\n")
+    os.replace(path + ".new", path)
+    return path
+
+
+def read_launcher_file(lid):
+    try:
+        with open(os.path.join(LAUNCHER_DIR, lid + ".json")) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def icon_path(d):
+    icon = d.get("icon") or ""
+    if not icon:
+        return ""
+    icon = os.path.expanduser(icon)
+    return icon if os.path.isabs(icon) else os.path.join(LOCAL_DIR, icon)
+
+
+def _png_width(path):
+    try:
+        with open(path, "rb") as f:
+            head = f.read(24)
+        return int.from_bytes(head[16:20], "big")
+    except OSError:
+        return 0
+
+
+def import_icon(src, lid):
+    """Copy an image into local/icons as a 64 px PNG. Returns the relative
+    path to store in the launcher, or "" if the image could not be used."""
+    os.makedirs(ICON_DIR, exist_ok=True)
+    dest = os.path.join(ICON_DIR, lid + ".png")
+    rel = os.path.join("icons", lid + ".png")
+    convert = shutil.which("convert")
+    if convert:
+        with tempfile.TemporaryDirectory() as tmp:
+            try:
+                subprocess.run([convert, "-background", "none", src,
+                                os.path.join(tmp, "f-%03d.png")],
+                               capture_output=True, timeout=60)
+                frames = glob.glob(os.path.join(tmp, "*.png"))
+                if frames:  # .ico and .icns hold several sizes; take the largest
+                    best = max(frames, key=_png_width)
+                    size = f"{ICON_SIZE}x{ICON_SIZE}"
+                    done = subprocess.run(
+                        [convert, best, "-resize", size, "-background", "none",
+                         "-gravity", "center", "-extent", size, "PNG32:" + dest],
+                        capture_output=True, timeout=60)
+                    if done.returncode == 0 and os.path.exists(dest):
+                        return rel
+            except (OSError, subprocess.SubprocessError):
+                pass
+    if src.lower().endswith(".png"):
+        shutil.copyfile(src, dest)  # the window shrinks large PNGs itself
+        return rel
+    return ""
+
+
+def active_launcher_units():
+    """{launcher id: systemd unit} for launchers started from here."""
+    out = run(["systemctl", "--user", "list-units", "lhm-*", "--state=active",
+               "--no-legend", "--plain"])
+    units = {}
+    for line in out.splitlines():
+        m = re.match(r"(lhm-(.+)-\d+\.scope)", line.strip())
+        if m:
+            units[m.group(2)] = m.group(1)
+    return units
+
+
+def launcher_log(lid):
+    return os.path.join(LOG_DIR, lid + ".log")
+
+
+def start_launcher(d):
+    """Start a launcher detached from this window. Returns (ok, message, proc).
+
+    The command runs in its own systemd scope, so it keeps running after the
+    manager closes, can be stopped as a group, and is not tied to whatever
+    terminal or editor the manager was started from.
+    """
+    cwd = d["cwd"]
+    if not os.path.isdir(cwd):
+        return False, f"Folder not found: {cwd}", None
+    os.makedirs(LOG_DIR, exist_ok=True)
+    log = launcher_log(d["id"])
+    script = (f"exec >>{shlex.quote(log)} 2>&1; echo; "
+              f"echo \"== {d['name']} started $(date) ==\"; {d['command']}")
+    skip = ("SNAP", "ELECTRON_", "GIO_LAUNCHED", "VSCODE_", "CHROME_DESKTOP",
+            "CONDA_", "VIRTUAL_ENV", "PYTHONPATH", "PYTHONHOME")
+    env = {k: v for k, v in os.environ.items() if not k.startswith(skip)}
+    cmd = ["bash", "-c", script]
+    if shutil.which("systemd-run"):
+        unit = f"lhm-{d['id']}-{int(time.time())}"
+        cmd = ["systemd-run", "--user", "--scope", "--collect", "--quiet",
+               f"--unit={unit}", "-p", "TimeoutStopSec=8"] + cmd
+    try:
+        proc = subprocess.Popen(cmd, cwd=cwd, env=env, start_new_session=True,
+                                stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL)
+    except OSError as exc:
+        return False, f"Could not start {d['name']}: {exc}", None
+    return True, f"Launched {d['name']}.", proc
+
+
+def stop_launcher_unit(unit):
+    done = subprocess.run(["systemctl", "--user", "stop", unit],
+                          capture_output=True, text=True, timeout=30)
+    return done.returncode == 0
+
+
+def port_open(port):
+    for host in ("127.0.0.1", "::1"):
+        try:
+            socket.create_connection((host, port), 0.3).close()
+            return True
+        except OSError:
+            pass
+    return False
+
+
+def cli_launchers():
+    items = load_launchers()
+    if not items:
+        print(f"No launchers yet. Files go in {LAUNCHER_DIR}")
+        return 0
+    units = active_launcher_units()
+    print(f"{'ID':<26} {'KIND':<9} {'PORT':>5}  {'':1} NAME")
+    for d in items:
+        running = d["id"] in units or (d.get("port") and port_open(int(d["port"])))
+        print(f"{d['id']:<26} {d['kind']:<9} {str(d.get('port') or '-'):>5}  "
+              f"{'*' if d['favorite'] else ' '} {d['name']}"
+              f"{'   [running]' if running else ''}")
+    return 0
+
+
+def cli_add_launcher(argv):
+    ap = argparse.ArgumentParser(prog="manager --add-launcher", add_help=False)
+    ap.add_argument("--add-launcher", action="store_true")
+    ap.add_argument("--name")
+    ap.add_argument("--cwd")
+    ap.add_argument("--command")
+    ap.add_argument("--id")
+    ap.add_argument("--kind", choices=LAUNCHER_KINDS)
+    ap.add_argument("--port", type=int)
+    ap.add_argument("--url")
+    ap.add_argument("--icon")
+    ap.add_argument("--letters")
+    ap.add_argument("--description")
+    ap.add_argument("--favorite", action="store_true")
+    a = ap.parse_args(argv)
+    lid = slugify(a.id or a.name or "")
+    existing = read_launcher_file(lid) if (a.id or a.name) else None
+    data = dict(existing or {})
+    for key in ("name", "command", "kind", "port", "url", "letters", "description"):
+        if getattr(a, key) is not None:
+            data[key] = getattr(a, key)
+    if a.cwd:
+        data["cwd"] = os.path.abspath(os.path.expanduser(a.cwd))
+    if a.favorite:
+        data["favorite"] = True
+    missing = [k for k in ("name", "cwd", "command") if not data.get(k)]
+    if missing:
+        print("Missing: " + ", ".join("--" + m for m in missing))
+        return 2
+    if not os.path.isdir(data["cwd"]):
+        print(f"Folder not found: {data['cwd']}")
+        return 2
+    if a.icon:
+        src = os.path.abspath(os.path.expanduser(a.icon))
+        if not os.path.isfile(src):
+            print(f"Icon not found: {src}")
+            return 2
+        rel = import_icon(src, lid)
+        if rel:
+            data["icon"] = rel
+        else:
+            print("Could not convert that icon; using letters instead.")
+    path = write_launcher(lid, data)
+    print(f"{'Updated' if existing else 'Added'} launcher '{lid}': {path}")
+    return 0
+
+
+def cli_remove_launcher(lid):
+    path = os.path.join(LAUNCHER_DIR, lid + ".json")
+    if not os.path.exists(path):
+        print(f"No launcher named '{lid}'.")
+        return 1
+    os.unlink(path)
+    icon = os.path.join(ICON_DIR, lid + ".png")
+    if os.path.exists(icon):
+        os.unlink(icon)
+    print(f"Removed launcher '{lid}'.")
+    return 0
+
+
+def cli_launch(lid):
+    match = [d for d in load_launchers() if d["id"] == lid]
+    if not match:
+        print(f"No launcher named '{lid}'. Try: manager --launchers")
+        return 1
+    ok, msg, _proc = start_launcher(match[0])
+    print(msg + (f"  Log: {launcher_log(lid)}" if ok else ""))
+    return 0 if ok else 1
+
+
 # -------------------------------------------------------------- updates ---
 
 def parse_version(text):
@@ -859,7 +1146,8 @@ def run_gui(select_port=None):
 
     state = {"entries": [], "by_key": {}, "selected": None, "rendered": None,
              "rows": None, "stopping": {}, "http": {}, "scanned": False,
-             "preselect": select_port}
+             "preselect": select_port, "launchers": [], "units": {},
+             "icons": {}, "hover": None, "launch_sig": None, "tab": None}
     events = queue.Queue()
     wake = threading.Event()
     scanner = Scanner()
@@ -924,8 +1212,50 @@ def run_gui(select_port=None):
                       padx=16, pady=6)
     status.pack(fill="x", side="left", expand=True)
 
+    # Tabs: a slim row of two text buttons that swap the main area.
+    style.configure("Tab.TButton", padding=(10, 3), font=F(9, "bold"),
+                    foreground=MUTED, borderwidth=0, relief="flat")
+    style.map("Tab.TButton", foreground=[("active", INK)])
+    style.configure("TabOn.TButton", padding=(10, 3), font=F(9, "bold"),
+                    foreground=ACCENT, borderwidth=0, relief="flat")
+    style.map("TabOn.TButton", foreground=[("active", ACCENT)])
+    tabrow = tk.Frame(root, bg=BG)
+    tabrow.pack(fill="x", padx=8, pady=(0, 4))
+    tab_buttons = {}
+    for tab_id, tab_text in (("servers", "SERVERS"), ("launcher", "LAUNCHER")):
+        b = ttk.Button(tabrow, text=tab_text, style="Tab.TButton",
+                       command=lambda t=tab_id: show_tab(t))
+        b.pack(side="left")
+        tab_buttons[tab_id] = b
+
     panes = tk.PanedWindow(root, orient="horizontal", bg=BG, sashwidth=8, bd=0)
-    panes.pack(fill="both", expand=True, padx=16)
+    launch_frame = tk.Frame(root, bg=PANEL, highlightbackground=LINE,
+                            highlightcolor=LINE, highlightthickness=1)
+    lcanvas = tk.Canvas(launch_frame, bg=PANEL, highlightthickness=0, bd=0)
+    lscroll2 = ttk.Scrollbar(launch_frame, orient="vertical", command=lcanvas.yview)
+    lcanvas.configure(yscrollcommand=lscroll2.set)
+    lscroll2.pack(side="right", fill="y")
+    lcanvas.pack(fill="both", expand=True)
+
+    def show_tab(tab):
+        if tab not in tab_buttons:
+            tab = "servers"
+        if state["tab"] == tab:
+            return
+        state["tab"] = tab
+        panes.pack_forget()
+        launch_frame.pack_forget()
+        if tab == "servers":
+            panes.pack(fill="both", expand=True, padx=16)
+        else:
+            launch_frame.pack(fill="both", expand=True, padx=16)
+        for name, b in tab_buttons.items():
+            b.configure(style="TabOn.TButton" if name == tab else "Tab.TButton")
+        if scanner.config.get("tab") != tab:
+            scanner.config["tab"] = tab
+            save_config(scanner.config)
+
+    show_tab("servers" if select_port else scanner.config.get("tab", "servers"))
 
     left = tk.Frame(panes, bg=PANEL, highlightbackground=LINE, highlightcolor=LINE, highlightthickness=1)
     cols = ("port", "what", "cpu", "mem", "stop")
@@ -1171,6 +1501,7 @@ def run_gui(select_port=None):
         render_list()
         render_summary()
         render_detail()
+        draw_launchers()
 
     def start_probe(e):
         key = (e["key"], e["start"])
@@ -1325,8 +1656,255 @@ def run_gui(select_port=None):
     root.bind("<Control-w>", lambda ev: root.destroy())
 
     # --- background work
+    # --- launcher tab
+    CELL_W, CELL_H, PAD = 128, 132, 20
+
+    def launcher_running(d):
+        if d["id"] in state["units"]:
+            return True
+        port = d.get("port")
+        return bool(port) and any(e["port"] == port for e in state["entries"])
+
+    def launcher_image(d):
+        path = icon_path(d)
+        if not path:
+            return None
+        try:
+            stamp = os.path.getmtime(path)
+        except OSError:
+            return None
+        cached = state["icons"].get(path)
+        if cached and cached[0] == stamp:
+            return cached[1]
+        try:
+            img = tk.PhotoImage(file=path)
+        except tk.TclError:
+            return None
+        biggest = max(img.width(), img.height())
+        if biggest > ICON_SIZE:
+            img = img.subsample(-(-biggest // ICON_SIZE))
+        state["icons"][path] = (stamp, img)
+        return img
+
+    def rounded(x0, y0, x1, y1, r, **kw):
+        pts = [x0 + r, y0, x1 - r, y0, x1, y0, x1, y0 + r, x1, y1 - r, x1, y1,
+               x1 - r, y1, x0 + r, y1, x0, y1, x0, y1 - r, x0, y0 + r, x0, y0]
+        return lcanvas.create_polygon(pts, smooth=True, **kw)
+
+    def draw_tile(d, cx, top):
+        tag = "L:" + d["id"]
+        hot = state["hover"] == d["id"]
+        running = launcher_running(d)
+        lcanvas.create_rectangle(cx - CELL_W // 2 + 4, top, cx + CELL_W // 2 - 4,
+                                 top + CELL_H - 10, fill="#0d0d0d" if hot else PANEL,
+                                 outline=DIM if hot else PANEL, tags=(tag,))
+        half = ICON_SIZE // 2
+        iy = top + 12 + half
+        img = launcher_image(d)
+        if img is not None:
+            lcanvas.create_image(cx, iy, image=img, tags=(tag,))
+        else:
+            rounded(cx - half, iy - half, cx + half, iy + half, 14,
+                    fill="#101010", outline=ACCENT if running else DIM, width=1,
+                    tags=(tag,))
+            lcanvas.create_text(cx, iy, text=d["letters"], fill=INK,
+                                font=F(20, "bold"), tags=(tag,))
+        if running:
+            lcanvas.create_oval(cx + half - 9, iy - half - 3, cx + half + 3,
+                                iy - half + 9, fill=ACCENT, outline=PANEL, width=2,
+                                tags=(tag,))
+        lcanvas.create_text(cx, iy + half + 8, text=d["name"], width=CELL_W - 14,
+                            anchor="n", justify="center", font=F(9),
+                            fill=ACCENT if running else (INK if hot else "#8c8c8c"),
+                            tags=(tag,))
+
+    def draw_launchers(force=False):
+        width = max(lcanvas.winfo_width(), 300)
+        items = state["launchers"]
+        sig = (width, state["hover"], state["scanned"],
+               json.dumps(items, sort_keys=True, default=str),
+               tuple(d["id"] for d in items if launcher_running(d)))
+        if sig == state["launch_sig"] and not force:
+            return
+        state["launch_sig"] = sig
+        lcanvas.delete("all")
+        if not items:
+            lcanvas.create_text(
+                width // 2, 150, fill=MUTED, font=F(10), justify="center",
+                text="No launchers yet.\n\nAsk an agent to “add this app to the "
+                     "Localhost Manager”,\nor run:  manager --add-launcher --help")
+            lcanvas.configure(scrollregion=(0, 0, width, 300))
+            return
+        cols = max(1, (width - 2 * PAD) // CELL_W)
+        favorites = [d for d in items if d["favorite"]]
+        others = [d for d in items if not d["favorite"]]
+        y = PAD
+        for group in (favorites, others):
+            if not group:
+                continue
+            if group is others and favorites:
+                lcanvas.create_line(PAD, y, width - PAD, y, fill=DIM)
+                y += PAD
+            for i, d in enumerate(group):
+                draw_tile(d, PAD + (i % cols) * CELL_W + CELL_W // 2,
+                          y + (i // cols) * CELL_H)
+            y += ((len(group) - 1) // cols + 1) * CELL_H
+        lcanvas.configure(scrollregion=(0, 0, width, y + PAD))
+
+    def launcher_at(event):
+        for item in lcanvas.find_overlapping(
+                lcanvas.canvasx(event.x), lcanvas.canvasy(event.y),
+                lcanvas.canvasx(event.x), lcanvas.canvasy(event.y)):
+            for tag in lcanvas.gettags(item):
+                if tag.startswith("L:"):
+                    lid = tag[2:]
+                    return next((d for d in state["launchers"] if d["id"] == lid), None)
+        return None
+
+    def do_launch(d):
+        flash(f"Launching {d['name']}…")
+
+        def work():
+            ok, msg, proc = start_launcher(d)
+            if not ok:
+                events.put(("flash", msg, False))
+                return
+            wake.set()
+            try:
+                code = proc.wait(timeout=4)
+            except subprocess.TimeoutExpired:
+                code = None
+            if code not in (None, 0):
+                events.put(("flash", f"{d['name']} exited right away (code {code}). "
+                                     f"Log: {short_path(launcher_log(d['id']))}", False))
+                wake.set()
+                return
+            events.put(("flash", msg, True))
+            if d.get("url") and d.get("port") and d.get("open_browser", d["kind"] == "web"):
+                deadline = time.time() + 60
+                while time.time() < deadline:
+                    if port_open(int(d["port"])):
+                        webbrowser.open(d["url"])
+                        break
+                    time.sleep(0.5)
+            proc.wait()
+            wake.set()
+        threading.Thread(target=work, daemon=True).start()
+
+    def launcher_click(event):
+        d = launcher_at(event)
+        if not d:
+            return
+        if launcher_running(d):
+            if d.get("url"):
+                webbrowser.open(d["url"])
+                flash(f"{d['name']} is already running; opened {d['url']}.")
+            else:
+                flash(f"{d['name']} is already running. Right-click to stop it "
+                      "or start another.")
+            return
+        do_launch(d)
+
+    def launcher_motion(event):
+        d = launcher_at(event)
+        lid = d["id"] if d else None
+        if lid != state["hover"]:
+            state["hover"] = lid
+            lcanvas.configure(cursor="hand2" if d else "")
+            draw_launchers()
+            if d:
+                set_status(d.get("description") or f"{short_path(d['cwd'])}  $ {d['command']}")
+
+    def launcher_stop(d):
+        unit = state["units"].get(d["id"])
+        if unit:
+            flash(f"Stopping {d['name']}…")
+
+            def work():
+                ok = stop_launcher_unit(unit)
+                events.put(("flash", f"Stopped {d['name']}." if ok
+                            else f"Could not stop {d['name']}.", ok))
+                wake.set()
+            threading.Thread(target=work, daemon=True).start()
+            return
+        keys = [e["key"] for e in state["entries"]
+                if e["port"] == d.get("port") and e.get("uid") == ME]
+        if keys:
+            stop_keys(keys)
+
+    def launcher_set(d, **changes):
+        data = read_launcher_file(d["id"])
+        if data is None:
+            return
+        data.update(changes)
+        write_launcher(d["id"], data)
+        wake.set()
+
+    def launcher_remove(d):
+        if messagebox.askyesno("Remove launcher?",
+                               f"Remove “{d['name']}” from the launcher?\n\n"
+                               "Only the launcher entry is deleted, not the app.",
+                               parent=root):
+            cli_remove_launcher(d["id"])
+            wake.set()
+
+    def open_path(path):
+        try:
+            subprocess.Popen(["xdg-open", path], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+        except OSError as exc:
+            flash(f"Could not open {path}: {exc}", False)
+
+    def launcher_menu(event):
+        d = launcher_at(event)
+        if not d:
+            return
+        running = launcher_running(d)
+        menu.delete(0, "end")
+        menu.add_command(label="Start another copy" if running else "Launch",
+                         command=lambda: do_launch(d))
+        if d.get("url"):
+            menu.add_command(label=f"Open {d['url']}",
+                             command=lambda: webbrowser.open(d["url"]))
+        if running:
+            menu.add_command(label="Stop", command=lambda: launcher_stop(d))
+        menu.add_separator()
+        if d["favorite"]:
+            menu.add_command(label="Remove from favorites",
+                             command=lambda: launcher_set(d, favorite=False))
+        else:
+            menu.add_command(label="Add to favorites",
+                             command=lambda: launcher_set(d, favorite=True))
+        menu.add_separator()
+        menu.add_command(label="Open folder", command=lambda: open_path(d["cwd"]))
+        if os.path.exists(launcher_log(d["id"])):
+            menu.add_command(label="Show log",
+                             command=lambda: open_path(launcher_log(d["id"])))
+        menu.add_command(label="Edit launcher file", command=lambda: open_path(
+            os.path.join(LAUNCHER_DIR, d["id"] + ".json")))
+        menu.add_command(label="Remove launcher…", command=lambda: launcher_remove(d))
+        menu.tk_popup(event.x_root, event.y_root)
+
+    def launcher_leave(_event):
+        if state["hover"] is not None:
+            state["hover"] = None
+            draw_launchers()
+
+    lcanvas.bind("<Configure>", lambda ev: draw_launchers())
+    lcanvas.bind("<Motion>", launcher_motion)
+    lcanvas.bind("<Leave>", launcher_leave)
+    lcanvas.bind("<ButtonRelease-1>", launcher_click)
+    lcanvas.bind("<Button-3>", launcher_menu)
+    lcanvas.bind("<Button-4>", lambda ev: lcanvas.yview_scroll(-2, "units"))
+    lcanvas.bind("<Button-5>", lambda ev: lcanvas.yview_scroll(2, "units"))
+
     def scan_loop():
         while True:
+            try:
+                events.put(("launchers", load_launchers(), active_launcher_units()))
+            except Exception as exc:
+                events.put(("error", f"Launcher scan failed: {exc}"))
             try:
                 events.put(("scan", scanner.scan()))
             except Exception as exc:
@@ -1390,6 +1968,11 @@ def run_gui(select_port=None):
                     wake.set()
                 elif kind == "error":
                     set_status(ev[1])
+                elif kind == "launchers":
+                    state["launchers"], state["units"] = ev[1], ev[2]
+                    draw_launchers()
+                elif kind == "flash":
+                    flash(ev[1], ev[2])
                 elif kind == "update_checked":
                     update_checked(ev[1], ev[2])
                 elif kind == "update_done":
@@ -1492,6 +2075,18 @@ def main(argv):
         return 0
     if "--update" in argv:
         return cli_update()
+    if "--launchers" in argv:
+        return cli_launchers()
+    if "--add-launcher" in argv:
+        return cli_add_launcher(argv)
+    for flag, action in (("--remove-launcher", cli_remove_launcher),
+                         ("--launch", cli_launch)):
+        if flag in argv:
+            i = argv.index(flag)
+            if i + 1 >= len(argv):
+                print(f"usage: manager {flag} ID")
+                return 2
+            return action(argv[i + 1])
     if "--list" in argv:
         return cli_list("--all" in argv)
     if "--stop" in argv:

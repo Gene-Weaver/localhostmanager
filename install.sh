@@ -15,7 +15,7 @@ cat > "$HOME/bin/manager" <<EOF
 #!/bin/sh
 # Localhost Manager launcher (written by $DIR/install.sh)
 case "\$1" in
-    --list|--stop|--update|--version|-h|--help) exec $PY "$APP" "\$@" ;;
+    --list|--stop|--update|--version|--launchers|--launch|--add-launcher|--remove-launcher|-h|--help) exec $PY "$APP" "\$@" ;;
 esac
 # Start it from the systemd user session instead of as a child of this
 # terminal. Otherwise, when the terminal lives inside a snap app such as
