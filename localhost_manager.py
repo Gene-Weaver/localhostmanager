@@ -31,7 +31,7 @@ import urllib.error
 import urllib.request
 import webbrowser
 
-__version__ = "1.0.0"
+__version__ = "1.0.101"
 REPO = "Gene-Weaver/localhostmanager"
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -1450,6 +1450,11 @@ def run_gui(select_port=None):
         threading.Thread(target=work, daemon=True).start()
 
     update_btn.configure(command=start_update_check)
+    # Confirm a version change (first run or just after an update).
+    if scanner.config.get("last_version") != __version__:
+        scanner.config["last_version"] = __version__
+        save_config(scanner.config)
+        flash(f"Now running v{__version__}.")
     root.protocol("WM_DELETE_WINDOW", on_close)
     threading.Thread(target=scan_loop, daemon=True).start()
     threading.Thread(target=instance_loop, daemon=True).start()
